@@ -71,7 +71,7 @@ bun build --compile --minify --sourcemap ./examples/todoapp/app.ts --outfile tod
 >
 > #### 🪟 To hide it in Windows:
 >
-> Download and run [hidecmd.bat](https://github.com/tr1ckydev/webview-bun/blob/main/scripts/hidecmd.bat) from this repository, provide the exe path when prompted.
+> Download and run [hidecmd.ts](https://github.com/tr1ckydev/webview-bun/blob/main/scripts/hidecmd.ts) from this repository, provide the exe path when prompted.
 >
 > #### 🍎 To hide it in macOS:
 >
