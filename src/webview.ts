@@ -1,5 +1,16 @@
+import { writeFileSync, unlinkSync } from "fs";
+import { tmpdir } from "os";
+import { resolve } from "path";
+import { pathToFileURL } from "url";
+import { type Hash, createHash } from "crypto"
+
 import { CString, FFIType, JSCallback, type Pointer } from "bun:ffi";
-import { encodeCString, instances, lib } from "./ffi";
+import { encodeCString, instances, lib, shell32, user32 } from "./ffi";
+
+const WINDOWS_NAVIGATE_TO_STRING_LIMIT_BYTES = 2 * 1024 * 1024;
+const WM_SETICON = 0x0080;
+const ICON_SMALL = 0;
+const ICON_BIG = 1;
 
 /** Window size */
 export interface Size {
@@ -27,6 +38,10 @@ export const enum SizeHint {
 export class Webview {
   #handle: Pointer | null = null;
   #callbacks: Map<string, JSCallback> = new Map();
+  #htmlTempFilePath: string | null = null;
+  #hashInstance: Hash | null = null;
+  #smallWindowIcon: bigint | null = null;
+  #largeWindowIcon: bigint | null = null;
 
   /** **UNSAFE**: Highly unsafe API, beware!
    *
@@ -148,7 +163,35 @@ export class Webview {
         ? debugOrHandle
         : lib.symbols.webview_create(Number(debugOrHandle), window);
     if (size !== undefined) this.size = size;
+    queueMicrotask(() => this.#applyEmbeddedExecutableIcon());
     instances.push(this);
+  }
+
+  #applyEmbeddedExecutableIcon() {
+    if (process.platform !== "win32" || !shell32 || !user32 || !this.#handle || !this.unsafeWindowHandle) {
+      return;
+    }
+
+    const executablePath = Buffer.from(`${process.execPath}\0`, "utf16le");
+    const largeIconBuffer = Buffer.alloc(8);
+    const smallIconBuffer = Buffer.alloc(8);
+    const extracted = shell32.symbols.ExtractIconExW(
+      executablePath,
+      0,
+      largeIconBuffer,
+      smallIconBuffer,
+      1,
+    );
+
+    if (!extracted) {
+      return;
+    }
+
+    this.#largeWindowIcon = largeIconBuffer.readBigUInt64LE();
+    this.#smallWindowIcon = smallIconBuffer.readBigUInt64LE();
+
+    user32.symbols.SendMessageW(this.unsafeWindowHandle, WM_SETICON, ICON_BIG, this.#largeWindowIcon || this.#smallWindowIcon);
+    user32.symbols.SendMessageW(this.unsafeWindowHandle, WM_SETICON, ICON_SMALL, this.#smallWindowIcon || this.#largeWindowIcon);
   }
 
   /**
@@ -157,6 +200,20 @@ export class Webview {
    */
   destroy() {
     for (const callback of this.#callbacks.keys()) this.unbind(callback);
+    if (this.#htmlTempFilePath) {
+      try {
+        unlinkSync(this.#htmlTempFilePath);
+      } catch {}
+      this.#htmlTempFilePath = null;
+    }
+    if (user32 && this.#largeWindowIcon !== null) {
+      user32.symbols.DestroyIcon(this.#largeWindowIcon);
+      this.#largeWindowIcon = null;
+    }
+    if (user32 && this.#smallWindowIcon !== null) {
+      user32.symbols.DestroyIcon(this.#smallWindowIcon);
+      this.#smallWindowIcon = null;
+    }
     lib.symbols.webview_terminate(this.#handle);
     lib.symbols.webview_destroy(this.#handle);
     this.#handle = null;
@@ -175,6 +232,22 @@ export class Webview {
    * Sets the current HTML of the webview to the given html string.
    */
   setHTML(html: string) {
+    // Windows has a limit on string lengths
+    if (process.platform === "win32") {
+      const htmlByteLength = Buffer.byteLength(html, "utf8");
+      if (htmlByteLength > WINDOWS_NAVIGATE_TO_STRING_LIMIT_BYTES) {
+        this.#hashInstance ??= createHash("md5");
+        const htmlHash = this.#hashInstance.update(html).digest("hex");
+
+        const tempFilePath = resolve(tmpdir(), `webview-bun-${htmlHash}.html`);
+        writeFileSync(tempFilePath, html, "utf8");
+        this.#htmlTempFilePath = tempFilePath;
+
+        this.navigate(pathToFileURL(this.#htmlTempFilePath).href);
+        return;
+      }
+    }
+
     lib.symbols.webview_set_html(this.#handle, encodeCString(html));
   }
 
@@ -185,6 +258,28 @@ export class Webview {
   run() {
     lib.symbols.webview_run(this.#handle);
     this.destroy();
+  }
+
+  /** Pump the OS message loop once.
+   *  @returns `true` if the window should keep running.
+   */
+  pump(block: boolean = false): boolean {
+    return !!lib.symbols.webview_pump_msgloop(this.#handle, block ? 1 : 0);
+  }
+
+  /**
+   * Run without blocking Bun’s event‑loop.
+   * @param onClose A callback for when the webview is closed.
+   */
+  runNonBlocking(onClose?: () => void): void {
+    const step = () => {
+      if (this.pump(false)) setTimeout(step, 0);
+      else {
+        this.destroy();
+        onClose?.()
+      }
+    };
+    step();
   }
 
   /**
@@ -287,6 +382,9 @@ export class Webview {
       if (result instanceof Promise) {
         result.then((r) =>
           this.return(seq, success ? 0 : 1, JSON.stringify(r)),
+        )
+        .catch((e) =>
+          this.return(seq, 1, JSON.stringify(e))
         );
       } else {
         this.return(seq, success ? 0 : 1, JSON.stringify(result));
